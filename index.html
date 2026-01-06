@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>docx placeholder replacer (auto template)</title>
+<script src="https://unpkg.com/jszip/dist/jszip.min.js"></script>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial;margin:20px;max-width:900px}
+  label{display:block;margin-top:10px}
+  input,select,textarea{width:100%;padding:8px;margin-top:6px}
+  button{margin-top:12px;padding:8px 12px;border-radius:6px;border:0;cursor:pointer}
+  .row{display:flex;gap:10px}
+  .note{font-size:13px;color:#444;margin-top:8px}
+  .preview{white-space:pre-wrap;border:1px dashed #ccc;padding:8px;margin-top:8px}
+</style>
+</head>
+<body>
+
+<h2>Loan Form replacer (Automated)</h2>
+
+<label>date (enter as DDMMYYYY — for example 22072025)</label>
+<input id="dateInput"/>
+
+<label>loan number</label>
+<input id="loanNumber"/>
+
+<label>full name</label>
+<input id="fullName"/>
+
+<label>id number</label>
+<input id="idNumber"/>
+
+<label>county</label>
+<input id="county"/>
+
+<label>p.o. box</label>
+<input id="poBox"/>
+
+<label>loan amount (digits only)</label>
+<input id="loanDigits"/>
+
+<label>number of installments</label>
+<input id="noInstallments"/>
+
+<label>installment amount</label>
+<input id="installmentDigits"/>
+
+<label>evaluation fee</label>
+<input id="evaluationFee"/>
+
+<label id="regLabel">reg fee (only if loan number = 1)</label>
+<input id="regFee"/>
+
+<div class="row">
+  <button id="runBtn">process and download</button>
+  <button id="previewBtn">preview replacements</button>
+</div>
+
+<div id="status" class="note"></div>
+<div id="preview" class="preview"></div>
+
+<script>
+const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+let templateArrayBuffer = null;
+
+/* auto-load template */
+fetch('./Template.docx')
+  .then(r => r.arrayBuffer())
+  .then(buf => {
+    templateArrayBuffer = buf;
+    document.getElementById('status').textContent = 'template loaded';
+  })
+  .catch(() => {
+    document.getElementById('status').textContent = 'Template.docx not found';
+  });
+
+function addCommas(n){
+  if (n === '' || n == null) return '';
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function numberToWords(num){
+  if (isNaN(num) || num === null) return '';
+  num = Number(num);
+  if (num === 0) return 'zero';
+
+  const a = ['','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen'];
+  const b = ['','', 'twenty','thirty','forty','fifty','sixty','seventy','eighty','ninety'];
+
+  function underThousand(n){
+    let str = '';
+    if (n >= 100){
+      str += a[Math.floor(n/100)] + ' hundred';
+      n %= 100;
+      if (n) str += ' ';
+    }
+    if (n >= 20){
+      str += b[Math.floor(n/10)];
+      if (n % 10) str += ' ' + a[n%10];
+    } else if (n > 0){
+      str += a[n];
+    }
+    return str;
+  }
+
+  const parts = [];
+  const millions = Math.floor(num / 1e6);
+  if (millions){ parts.push(underThousand(millions) + ' million'); num -= millions * 1e6; }
+  const thousands = Math.floor(num / 1000);
+  if (thousands){ parts.push(underThousand(thousands) + ' thousand'); num -= thousands * 1000; }
+  if (num) parts.push(underThousand(num));
+
+  if (parts.length > 1){
+    const last = parts.pop();
+    return parts.join(' ') + ' and ' + last;
+  }
+  return parts[0];
+}
+
+function toTitleCaseMoney(str){
+  return str.toLowerCase().split(' ')
+    .map(w => w === 'and' ? 'and' : w[0].toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function parseDDMMYYYY(s){
+  if (!/^\d{8}$/.test(s)) return null;
+  const d = +s.slice(0,2), m = +s.slice(2,4), y = +s.slice(4,8);
+  const dt = new Date(y, m-1, d);
+  return (dt && dt.getDate()===d) ? {d,m,y} : null;
+}
+
+function monthName(m){
+  return ['January','February','March','April','May','June','July','August','September','October','November','December'][m-1];
+}
+
+function buildReplacements(inputs){
+  const dt = parseDDMMYYYY(inputs.date);
+  if (!dt) return {error:'invalid date'};
+  const fullDate = dt.d + ' ' + monthName(dt.m).toUpperCase() + ' ' + dt.y;
+
+  const loanRaw = parseInt(inputs.loanDigits)||0;
+  const instRaw = parseInt(inputs.installmentDigits)||0;
+  const noRaw = parseInt(inputs.noInstallments)||0;
+
+  return {
+    map:{
+      '{FullDate}': fullDate,
+      '{Name}': inputs.fullName.toUpperCase(),
+      '{ID}': inputs.idNumber,
+      '{PoBox}': inputs.poBox,
+      '{COUNTY}': inputs.county.toUpperCase(),
+      '{Loan in digits}': addCommas(loanRaw),
+      '{Amount in words}': toTitleCaseMoney(numberToWords(loanRaw)) + ' Shillings',
+      '{Installment in digits}': addCommas(instRaw),
+      '{Installment in words}': toTitleCaseMoney(numberToWords(instRaw)) + ' Shillings',
+      '{No}': noRaw,
+      '{No in words}': toTitleCaseMoney(numberToWords(noRaw)),
+      '{Evaluation fee}': inputs.evaluationFee || '',
+      '{Reg fee}': inputs.loanNumber === '1' ? inputs.regFee : '*N/A*'
+    }
+  };
+}
+
+function replacePlaceholdersInXmlString(xmlString, map){
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
+  const tNodes = Array.from(xmlDoc.getElementsByTagNameNS(WORD_NS,'t'));
+
+  let fullText = tNodes.map(n=>n.textContent).join('');
+
+  for (const key in map){
+    let pos;
+    while ((pos = fullText.indexOf(key)) !== -1){
+      tNodes[0].textContent = fullText.replace(key, map[key]);
+      fullText = tNodes.map(n=>n.textContent).join('');
+    }
+  }
+  return new XMLSerializer().serializeToString(xmlDoc);
+}
+
+async function process(download){
+  if (!templateArrayBuffer){
+    document.getElementById('status').textContent = 'template not ready';
+    return;
+  }
+
+  const inputs = {
+    date: dateInput.value,
+    loanNumber: loanNumber.value,
+    fullName: fullName.value,
+    idNumber: idNumber.value,
+    county: county.value,
+    poBox: poBox.value,
+    loanDigits: loanDigits.value,
+    noInstallments: noInstallments.value,
+    installmentDigits: installmentDigits.value,
+    evaluationFee: evaluationFee.value,
+    regFee: regFee.value
+  };
+
+  const built = buildReplacements(inputs);
+  if (built.error){ status.textContent = built.error; return; }
+
+  const zip = await JSZip.loadAsync(templateArrayBuffer);
+  const xml = await zip.file('word/document.xml').async('string');
+  zip.file('word/document.xml', replacePlaceholdersInXmlString(xml, built.map));
+
+  if (download){
+    const blob = await zip.generateAsync({type:'blob'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Loan_Offer_' + inputs.fullName.replace(/\s+/g,'_') + '.docx';
+    a.click();
+  }
+
+  preview.textContent = JSON.stringify(built.map, null, 2);
+}
+
+runBtn.onclick = () => process(true);
+previewBtn.onclick = () => process(false);
+</script>
+</body>
+</html>
